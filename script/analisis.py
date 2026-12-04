@@ -275,14 +275,16 @@ def tahap_2_normalitas(df_tunak: pd.DataFrame) -> dict[str, Any]:
             kelas_rows.append(
                 {
                     "Rangkaian": nama,
-                    "Kelas": i + 1,
-                    "Batas Bawah": b_bawah,
-                    "Batas Atas": b_atas,
-                    "O_i": int(obs[i]),
-                    "E_i": expected,
-                    "(O_i - E_i)^2 / E_i": float(chi2_terms[i]),
+                    "Kelas (1..8)": i + 1,
+                    "Batas Bawah (°C)": b_bawah,
+                    "Batas Atas (°C)": b_atas,
+                    "Frekuensi Teramati (O_i)": int(obs[i]),
+                    "Frekuensi Ekspektasi (E_i)": expected,
+                    "Kontribusi Chi2 ((O_i - E_i)^2 / E_i)": float(chi2_terms[i]),
                 }
             )
+        kontribusi = sum(r["Kontribusi Chi2 ((O_i - E_i)^2 / E_i)"] for r in kelas_rows[-K_KELAS:])
+        assert abs(kontribusi - chi2_stat) < 1e-10, f"Jumlah kontribusi χ² {nama} != statistik uji"
 
         uji_rows.append(
             format_uji_hipotesis(
@@ -492,6 +494,81 @@ def rmse_vs_batas(df_tunak: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+N_BOOT = 10_000
+SEED_BOOT = 42
+PANJANG_BLOK = 5  # 5 data = 50 s, sama dengan jarak subsampel Tahap 3
+
+
+def rmse_ketidakpastian(df_tunak: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """SK 95% RMSE (bootstrap biasa & moving block bootstrap) dan uji t satu sampel e² vs MSE0 = 25 °C²."""
+    mse0 = SIGMA0**2
+    batas_pct = SIGMA0 / RENTANG_SKALA * 100.0
+    ke_pct = 100.0 / RENTANG_SKALA  # °C -> % rentang skala
+    boot_rows, t_rows = [], []
+    for nama, _, _, col_e, _ in RANGKAIAN_META:
+        e2 = df_tunak[col_e].to_numpy() ** 2
+        n = len(e2)
+        rmse = float(np.sqrt(e2.mean()))
+
+        rng = np.random.default_rng(SEED_BOOT)
+        idx = rng.integers(0, n, size=(N_BOOT, n))
+        rmse_iid = np.sqrt(e2[idx].mean(axis=1))
+
+        # Moving block bootstrap: blok tumpang tindih sepanjang L, disambung lalu dipotong ke n data.
+        rng = np.random.default_rng(SEED_BOOT)
+        n_blok = -(-n // PANJANG_BLOK)
+        awal = rng.integers(0, n - PANJANG_BLOK + 1, size=(N_BOOT, n_blok))
+        idx_mbb = (awal[:, :, None] + np.arange(PANJANG_BLOK)).reshape(N_BOOT, -1)[:, :n]
+        rmse_mbb = np.sqrt(e2[idx_mbb].mean(axis=1))
+
+        for metode, sampel in (("Bootstrap standar", rmse_iid), (f"Moving block bootstrap (L={PANJANG_BLOK})", rmse_mbb)):
+            lo, hi = (float(v) * ke_pct for v in np.percentile(sampel, [2.5, 97.5]))
+            boot_rows.append(
+                {
+                    "Rangkaian": nama,
+                    "Metode": metode,
+                    "Jumlah Resampling": N_BOOT,
+                    "RMSE (%)": rmse * ke_pct,
+                    "SK 95% Bawah (%)": lo,
+                    "SK 95% Atas (%)": hi,
+                    "Batas 5% di dalam SK": "Ya" if lo <= batas_pct <= hi else "Tidak",
+                }
+            )
+
+        m, s = float(e2.mean()), float(e2.std(ddof=1))
+        se = s / np.sqrt(n)
+        t_stat = (m - mse0) / se
+        p_dua = float(2.0 * stats.t.sf(abs(t_stat), df=n - 1))
+        p_kiri = float(stats.t.cdf(t_stat, df=n - 1))
+        res = stats.ttest_1samp(e2, mse0)
+        assert abs(t_stat - res.statistic) < 1e-10 and abs(p_dua - res.pvalue) < 1e-10, f"ttest_1samp e² {nama}"
+        t_crit = float(stats.t.isf(ALPHA / 2.0, df=n - 1))
+        ci_lo, ci_hi = m - t_crit * se, m + t_crit * se
+        rmse_lo = float(np.sqrt(max(ci_lo, 0.0))) * ke_pct
+        rmse_hi = float(np.sqrt(ci_hi)) * ke_pct
+        t_rows.append(
+            {
+                "Rangkaian": nama,
+                "n": n,
+                "Rata-rata e² (°C²)": m,
+                "s e² (°C²)": s,
+                "SE e² (°C²)": se,
+                "MSE0 (°C²)": mse0,
+                "t hitung": t_stat,
+                "db": n - 1,
+                "p dua sisi (H0: μ=25)": p_dua,
+                "p satu sisi kiri (H1: μ<25)": p_kiri,
+                "SK 95% e² Bawah (°C²)": ci_lo,
+                "SK 95% e² Atas (°C²)": ci_hi,
+                "SK 95% RMSE Bawah (%)": rmse_lo,
+                "SK 95% RMSE Atas (%)": rmse_hi,
+                "Batas 5% di dalam SK": "Ya" if rmse_lo <= batas_pct <= rmse_hi else "Tidak",
+                "Keputusan Satu Sisi": "Tolak H0 (RMSE < 5%)" if p_kiri < ALPHA else "Terima H0 (belum terbukti < 5%)",
+            }
+        )
+    return pd.DataFrame(boot_rows), pd.DataFrame(t_rows)
+
+
 def tahap_4_presisi(df_tunak: pd.DataFrame) -> dict[str, Any]:
     """Tahap 4: CI 95% variansi & SD, uji chi-square satu sisi σ², dan uji F dua sisi."""
     n = len(df_tunak)
@@ -571,6 +648,7 @@ def tahap_4_presisi(df_tunak: pd.DataFrame) -> dict[str, Any]:
         ("Rangkaian II", "Rangkaian III", "II–III"),
     ]
     uji_f_rows = []
+    rasio_rows = []
     f_ringkas_per_rangkaian: dict[str, list[str]] = {m[0]: [] for m in RANGKAIAN_META}
     short_label = {"Rangkaian I": "I", "Rangkaian II": "II", "Rangkaian III": "III"}
     for r_a, r_b, label in pasangan:
@@ -598,8 +676,26 @@ def tahap_4_presisi(df_tunak: pd.DataFrame) -> dict[str, Any]:
         )
         f_ringkas_per_rangkaian[r_a].append(f"{keputusan} vs {short_label[r_b]} (p={p_two:.4f})")
         f_ringkas_per_rangkaian[r_b].append(f"{keputusan} vs {short_label[r_a]} (p={p_two:.4f})")
+        # f_crit_high = F_0,025 (ekor kanan), f_crit_low = F_0,975
+        rasio_lo, rasio_hi = f_stat / f_crit_high, f_stat / f_crit_low
+        rasio_rows.append(
+            {
+                "Pasangan": f"{short_label[r_a]} / {short_label[r_b]}",
+                "s1² (°C²)": vars_dict[r_a],
+                "s2² (°C²)": vars_dict[r_b],
+                "s1²/s2²": f_stat,
+                "F_0,025 (114,114)": f_crit_high,
+                "F_0,975 (114,114)": f_crit_low,
+                "SK 95% σ1²/σ2² Bawah": rasio_lo,
+                "SK 95% σ1²/σ2² Atas": rasio_hi,
+                "SK 95% σ1/σ2 Bawah": float(np.sqrt(rasio_lo)),
+                "SK 95% σ1/σ2 Atas": float(np.sqrt(rasio_hi)),
+                "Memuat 1": "Ya" if rasio_lo <= 1.0 <= rasio_hi else "Tidak",
+            }
+        )
 
     f_status_summary = {k: "; ".join(v) for k, v in f_ringkas_per_rangkaian.items()}
+    df_rmse_boot, df_rmse_t = rmse_ketidakpastian(df_tunak)
 
     df_catatan = pd.DataFrame(
         [
@@ -622,6 +718,9 @@ def tahap_4_presisi(df_tunak: pd.DataFrame) -> dict[str, Any]:
         "status": presisi_status,
         "f_summary": f_status_summary,
         "df_rmse": rmse_vs_batas(df_tunak),
+        "df_ci_rasio": pd.DataFrame(rasio_rows),
+        "df_rmse_boot": df_rmse_boot,
+        "df_rmse_t": df_rmse_t,
     }
 
 
@@ -831,6 +930,35 @@ def tahap_5_anova(df_tunak: pd.DataFrame) -> dict[str, Any]:
         )
     assert abs(akurasi_rows[0]["F Rangkaian (ANOVA 2 jalur)"] - f_a) < 1e-8, "ANOVA e tidak cocok dengan hitungan manual"
 
+    def tabel_anova(y: np.ndarray) -> pd.DataFrame:
+        """Tabel ANOVA dua jalur tanpa pengulangan (kolom = rangkaian, baris = blok waktu)."""
+        gm = float(np.mean(y))
+        sst = float(np.sum((y - gm) ** 2))
+        ssa = float(b * np.sum((y.mean(axis=0) - gm) ** 2))
+        ssb = float(a * np.sum((y.mean(axis=1) - gm) ** 2))
+        sse = sst - ssa - ssb
+        mse = sse / df_err
+        baris = []
+        for sumber, ss, db in (("Rangkaian (faktor A)", ssa, df_a), ("Waktu (blok)", ssb, df_b)):
+            f = (ss / db) / mse
+            p = float(stats.f.sf(f, db, df_err))
+            baris.append(
+                {
+                    "Sumber Variasi": sumber, "SS": ss, "db": db, "MS": ss / db, "F": f,
+                    "F_kritis (alpha=0.05)": float(stats.f.isf(ALPHA, db, df_err)), "p_value": p,
+                    "Keputusan": "Tolak H0" if p < ALPHA else "Terima H0",
+                }
+            )
+        baris.append({"Sumber Variasi": "Galat", "SS": sse, "db": df_err, "MS": mse, "Keputusan": "-"})
+        baris.append({"Sumber Variasi": "Total", "SS": sst, "db": df_total, "Keputusan": "-"})
+        return pd.DataFrame(baris)
+
+    df_anova_abs = tabel_anova(np.abs(mat))
+    df_anova_kuadrat = tabel_anova(np.square(mat))
+    for tabel, baris_sm in ((df_anova_abs, akurasi_rows[1]), (df_anova_kuadrat, akurasi_rows[2])):
+        assert abs(tabel.loc[0, "F"] - baris_sm["F Rangkaian (ANOVA 2 jalur)"]) < 1e-8, "ANOVA manual != statsmodels"
+        assert abs(tabel.loc[0, "p_value"] - baris_sm["p ANOVA"]) < 1e-8, "ANOVA manual != statsmodels"
+
     # Tukey HSD pada |e|: MS_error dan df_error dari ANOVA dua jalur |e| (dihitung manual seperti pada e).
     abs_mat = np.abs(mat)
     gm_abs = float(np.mean(abs_mat))
@@ -880,6 +1008,8 @@ def tahap_5_anova(df_tunak: pd.DataFrame) -> dict[str, Any]:
         "df_tukey_uji": pd.DataFrame(tukey_uji_rows),
         "tukey_summary": tukey_summary,
         "df_akurasi": pd.DataFrame(akurasi_rows),
+        "df_anova_abs": df_anova_abs,
+        "df_anova_kuadrat": df_anova_kuadrat,
         "df_tukey_abs": pd.DataFrame(tukey_abs_rows),
         "tukey_abs_summary": tukey_abs_summary,
         "tolak_rangkaian": tolak_a,
@@ -936,6 +1066,14 @@ def tahap_6_rentang_suhu(df_tunak: pd.DataFrame) -> dict[str, Any]:
                 "df Welch-Satterthwaite": df_welch,
                 "Selisih Verifikasi t": diff_t,
                 "Selisih Verifikasi p": diff_p,
+                "s_rendah (°C)": float(np.sqrt(v1)),
+                "s_tinggi (°C)": float(np.sqrt(v2)),
+                "var_rendah": v1,
+                "var_tinggi": v2,
+                "rasio_variansi (F)": v1 / v2,
+                "p_value_F_dua_sisi": float(min(1.0, 2.0 * min(
+                    stats.f.cdf(v1 / v2, n1 - 1, n2 - 1), stats.f.sf(v1 / v2, n1 - 1, n2 - 1)
+                ))),
             }
         )
         uji_rows.append(
@@ -1330,13 +1468,32 @@ def setup_plot_style() -> None:
     )
 
 
+def _plot_ci_anotasi(ax: plt.Axes, means: list[float], margins: list[float], target: float, target_label: str, ylabel: str) -> None:
+    """Errorbar rata-rata ± margin SK 95% per rangkaian (gaya fig_04) dengan anotasi angka."""
+    names = [m[0] for m in RANGKAIAN_META]
+    x_pos = np.arange(len(names))
+    ax.axhline(target, color="#222222", linestyle="--", linewidth=1.2, label=target_label)
+    for i, (nama, *_, color) in enumerate(RANGKAIAN_META):
+        ax.errorbar(x_pos[i], means[i], yerr=margins[i], fmt="o", color=color, ecolor=color,
+                    elinewidth=2.0, capsize=6, markersize=7, label=nama)
+        ax.annotate(
+            angka_koma(f"{means[i]:.3f}\n[{means[i] - margins[i]:.3f}; {means[i] + margins[i]:.3f}]").replace("-", "−"),
+            (x_pos[i], means[i]), xytext=(10, 0), textcoords="offset points", va="center", fontsize=8,
+        )
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(names)
+    ax.set_xlim(-0.5, len(names) - 0.1)  # ruang anotasi di kanan titik terakhir
+    ax.set_ylabel(ylabel)
+    ax.legend(frameon=True, loc="best")
+
+
 def generate_figures(
     df_penuh: pd.DataFrame,
     df_tunak: pd.DataFrame,
     t3: dict[str, Any],
     t7: dict[str, Any],
 ) -> list[Path]:
-    """Menghasilkan 8 visualisasi PNG 300 dpi di folder output/."""
+    """Menghasilkan 10 visualisasi PNG 300 dpi di folder output/."""
     setup_plot_style()
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     generated: list[Path] = []
@@ -1550,7 +1707,84 @@ def generate_figures(
     plt.close(fig)
     generated.append(p8)
 
+    # 9. fig_09_ci_abs_error.png — rata-rata |e| dan SK 95% (t, db = n - 1)
+    n = len(df_tunak)
+    t_crit = float(stats.t.isf(ALPHA / 2.0, df=n - 1))
+    abs_e = [df_tunak[m[3]].abs().to_numpy() for m in RANGKAIAN_META]
+    abs_means = [float(v.mean()) for v in abs_e]
+    abs_margins = [t_crit * float(v.std(ddof=1)) / np.sqrt(n) for v in abs_e]
+    label_abs = "Rata-rata |e| dan CI 95% (°C)"
+    fig, ax = plt.subplots(figsize=(6.8, 4.4))
+    _plot_ci_anotasi(ax, abs_means, abs_margins, 0.0, "Error nol (0 °C)", label_abs)
+    fig.tight_layout()
+    koma(fig, x=False)
+    p9 = OUTPUT_DIR / "fig_09_ci_abs_error.png"
+    fig.savefig(p9)
+    plt.close(fig)
+    generated.append(p9)
+
+    # 10. fig_10_ci_bias_abs_gabungan.png — panel (a) bias, panel (b) |e|
+    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(12.0, 4.6))
+    _plot_ci_anotasi(ax_a, means, margins, 0.0, "Target bebas bias (0 °C)", "Rata-rata Error dan CI 95% (°C)")
+    ax_a.set_title("(a) Rata-rata Error / Bias (SK 95%)")
+    _plot_ci_anotasi(ax_b, abs_means, abs_margins, 0.0, "Error nol (0 °C)", label_abs)
+    ax_b.set_title("(b) Rata-rata |Error| / Akurasi (SK 95%)")
+    fig.tight_layout()
+    koma(fig, x=False)
+    p10 = OUTPUT_DIR / "fig_10_ci_bias_abs_gabungan.png"
+    fig.savefig(p10)
+    plt.close(fig)
+    generated.append(p10)
+
     return generated
+
+
+def tabel_markdown(judul: str, df: pd.DataFrame, desimal: int = 3) -> None:
+    """Mencetak DataFrame sebagai tabel Markdown dengan koma desimal (siap salin ke Google Docs)."""
+    def sel(v: Any) -> str:
+        if isinstance(v, (float, np.floating)):
+            return "-" if pd.isna(v) else f"{v:.{desimal}f}".replace(".", ",").replace("-", "−")
+        return str(v).replace(".", ",")  # batas kelas χ² disimpan sebagai teks
+    print(f"\n**{judul}**\n")
+    print("| " + " | ".join(map(str, df.columns)) + " |")
+    print("|" + "---|" * len(df.columns))
+    for baris in df.itertuples(index=False, name=None):
+        print("| " + " | ".join(sel(v) for v in baris) + " |")
+
+
+# Angka laporan (commit 70c06f5) yang tidak boleh berubah; dibandingkan pada 4 desimal.
+BASELINE = {
+    "bias": [0.7665, -3.1666, -2.3727],
+    "s": [4.0506, 3.9065, 2.7611],
+    "rmse_pct": [4.1052, 5.0155, 3.6314],
+    "chi2": [17.8, 11.1217, 11.4],
+    "f_anova_e": 42.7918,
+    "tukey_q": [12.3705, 9.8735, 2.497],
+    "welch_t": [6.083, 1.7258, 2.5923],
+    "welch_p": [0.0, 0.0873, 0.0108],
+    "f_abs": 4.3424, "p_abs": 0.0141, "f_kuadrat": 5.5732, "p_kuadrat": 0.0043,
+}
+
+
+def regression_check(t2: dict[str, Any], t3: dict[str, Any], t4: dict[str, Any], t5: dict[str, Any], t6: dict[str, Any]) -> None:
+    """Memastikan angka baseline laporan tidak berubah oleh tambahan analisis."""
+    nm = [m[0] for m in RANGKAIAN_META]
+    sekarang = {
+        "bias": [t3["status"][n]["mean"] for n in nm],
+        "s": [t4["status"][n]["sd"] for n in nm],
+        "rmse_pct": t4["df_rmse"]["RMSE (% rentang 100 °C)"].tolist(),
+        "chi2": [t2["status"][n]["chi2_stat"] for n in nm],
+        "f_anova_e": t5["f_a"],
+        "tukey_q": t5["df_tukey"]["q_hitung"].tolist(),
+        "welch_t": [t6["status"][n]["t_stat"] for n in nm],
+        "welch_p": [t6["status"][n]["p_val"] for n in nm],
+        "f_abs": t5["df_anova_abs"].loc[0, "F"], "p_abs": t5["df_anova_abs"].loc[0, "p_value"],
+        "f_kuadrat": t5["df_anova_kuadrat"].loc[0, "F"], "p_kuadrat": t5["df_anova_kuadrat"].loc[0, "p_value"],
+    }
+    gagal = [k for k, v in BASELINE.items() if not np.allclose(np.round(sekarang[k], 4), v, atol=1e-9)]
+    if gagal:
+        raise AssertionError(f"Regression check gagal pada: {gagal}")
+    print(f"Regression check OK: {len(BASELINE)} kelompok angka baseline tidak berubah.")
 
 
 def main() -> None:
@@ -1586,6 +1820,9 @@ def main() -> None:
     print_table("Uji F Dua Sisi Antar-Pasangan (Indikatif)", t4["df_uji_f"])
     print(f"\nCatatan: {t4['df_catatan'].iloc[0, 0]}")
     print_table("RMSE Dibandingkan Langsung dengan Batas 5% Rentang Skala", t4["df_rmse"])
+    print_table("SK 95% RMSE: Bootstrap Standar & Moving Block Bootstrap", t4["df_rmse_boot"])
+    print_table("Uji t Satu Sampel e² terhadap MSE0 = 25 °C² (RMSE0 = 5 °C)", t4["df_rmse_t"])
+    print_table("SK 95% Rasio Variansi & Rasio Simpangan Baku Antar-Pasangan", t4["df_ci_rasio"])
 
     print_section("TAHAP 5 — PERBANDINGAN RANGKAIAN: ANOVA DUA JALUR (n = 115)")
     t5 = tahap_5_anova(df_tunak)
@@ -1595,6 +1832,8 @@ def main() -> None:
         print_table("Uji Lanjut Tukey HSD Manual (MS_error & df_error ANOVA)", t5["df_tukey"])
         print_table("Ringkasan Uji Hipotesis Tukey HSD (Format Seragam)", t5["df_tukey_uji"])
     print_table("Perbandingan Bias vs Akurasi (e, |e|, e²): ANOVA Dua Jalur", t5["df_akurasi"])
+    print_table("Tabel ANOVA Dua Jalur Lengkap untuk |e|", t5["df_anova_abs"])
+    print_table("Tabel ANOVA Dua Jalur Lengkap untuk e²", t5["df_anova_kuadrat"])
     if not t5["df_tukey_abs"].empty:
         print_table("Uji Lanjut Tukey HSD pada |e| (Akurasi)", t5["df_tukey_abs"])
 
@@ -1659,6 +1898,9 @@ def main() -> None:
                 ("Uji F Dua Sisi Antar-Pasangan (Indikatif)", t4["df_uji_f"]),
                 ("Catatan Asumsi Independensi Uji F", t4["df_catatan"]),
                 ("RMSE Dibandingkan Langsung dengan Batas 5% Rentang Skala", t4["df_rmse"]),
+                (f"SK 95% RMSE: Bootstrap Standar & Moving Block Bootstrap ({N_BOOT} resampling, seed {SEED_BOOT})", t4["df_rmse_boot"]),
+                ("Uji t Satu Sampel e² terhadap MSE0 = 25 °C² (RMSE0 = 5 °C)", t4["df_rmse_t"]),
+                ("SK 95% Rasio Variansi σ1²/σ2² & Rasio Simpangan Baku σ1/σ2", t4["df_ci_rasio"]),
             ],
         ),
         (
@@ -1669,6 +1911,8 @@ def main() -> None:
                 ("Uji Lanjut Tukey HSD Manual (Detail Numerik)", t5["df_tukey"]),
                 ("Ringkasan Uji Hipotesis Tukey HSD (Format Seragam)", t5["df_tukey_uji"]),
                 ("Perbandingan Bias vs Akurasi (e, |e|, e²): ANOVA Dua Jalur", t5["df_akurasi"]),
+                ("Tabel ANOVA Dua Jalur Lengkap untuk |e|", t5["df_anova_abs"]),
+                ("Tabel ANOVA Dua Jalur Lengkap untuk e²", t5["df_anova_kuadrat"]),
                 ("Uji Lanjut Tukey HSD pada |e| (Akurasi)", t5["df_tukey_abs"]),
             ],
         ),
@@ -1703,6 +1947,31 @@ def main() -> None:
     print(f"Excel : {EXCEL_PATH}")
     for p in figs:
         print(f"Grafik: {p}")
+
+    print_section("RINGKASAN MARKDOWN TAHAP 1 PERBAIKAN (siap salin)")
+    tabel_markdown("A1–A2. SK 95% RMSE (bootstrap, 10.000 resampling, seed 42)", t4["df_rmse_boot"].drop(columns="Jumlah Resampling"), 2)
+    tabel_markdown(
+        "A3. Uji t satu sampel e² vs MSE0 = 25 °C² (db = 114)",
+        t4["df_rmse_t"].drop(columns=["n", "MSE0 (°C²)", "db"]),
+    )
+    tabel_markdown(
+        "B. Tabel frekuensi uji normalitas χ² (k = 8)",
+        t2["df_kelas"].assign(**{"Frekuensi Teramati (O_i)": t2["df_kelas"]["Frekuensi Teramati (O_i)"].astype(str)}),
+    )
+    tabel_markdown("B. Jumlah kontribusi χ²", t2["df_kelas"].groupby("Rangkaian", as_index=False)["Kontribusi Chi2 ((O_i - E_i)^2 / E_i)"].sum(), 2)
+    tabel_markdown("C1. ANOVA dua jalur |e|", t5["df_anova_abs"])
+    tabel_markdown("C2. ANOVA dua jalur e²", t5["df_anova_kuadrat"])
+    tabel_markdown(
+        "D1. Statistik pelengkap uji Welch",
+        t6["df_desk"][["Rangkaian", "s_rendah (°C)", "s_tinggi (°C)", "var_rendah", "var_tinggi", "rasio_variansi (F)", "p_value_F_dua_sisi"]],
+    )
+    tabel_markdown("D2. SK 95% rasio variansi & rasio simpangan baku (db = 114, 114)", t4["df_ci_rasio"])
+    print("\n**E. Gambar baru**\n")
+    for p in figs[8:]:
+        print(f"- `{p}`")
+
+    print_section("REGRESSION CHECK")
+    regression_check(t2, t3, t4, t5, t6)
 
 
 if __name__ == "__main__":
