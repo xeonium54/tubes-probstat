@@ -14,8 +14,10 @@ import pandas as pd
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from scipy import stats
+import statsmodels.api as sm
 from statsmodels.formula.api import ols
 from statsmodels.stats.anova import anova_lm
+from statsmodels.stats.contingency_tables import cochrans_q
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -25,8 +27,12 @@ OUTPUT_DIR = BASE_DIR / "output"
 EXCEL_PATH = OUTPUT_DIR / "hasil_analisis.xlsx"
 
 ALPHA = 0.05
-SIGMA0 = 1.0
+SIGMA0 = 5.0  # 5% dari rentang 0–100 °C, sama dengan batas RMSE
 TOLERANSI = 2.0
+# shortcut: panjang blok bootstrap tetap (≈ skala korelasi r1=0.69), upgrade ke pemilihan otomatis Politis-White bila perlu
+BLOK_BOOTSTRAP = 10
+N_BOOTSTRAP = 10000
+SEED = 20261204
 TRANSIEN_MAX_T = 40
 K_KELAS = 8
 RENTANG_SKALA = 100.0
@@ -78,6 +84,11 @@ def round_df(df: pd.DataFrame, decimals: int = 4) -> pd.DataFrame:
     return out
 
 
+def n_eff(n: int, r1: float) -> float:
+    """Ukuran sampel efektif rata-rata deret AR(1): n(1 - r1)/(1 + r1)."""
+    return n * (1.0 - r1) / (1.0 + r1)
+
+
 def print_section(title: str) -> None:
     """Mencetak pembatas bagian ke console."""
     print("\n" + "=" * 80)
@@ -114,24 +125,27 @@ def load_and_prepare_data() -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]
     df["rentang_suhu"] = "-"
     df.loc[df["fase"] == "tunak", "rentang_suhu"] = df_tunak["rentang_suhu"]
 
+    # z dihitung dengan dua basis: data penuh (s ikut membesar oleh titik transien) dan data tunak saja.
     outlier_rows = []
-    for nama, _, _, col_e, _ in RANGKAIAN_META:
-        s = df[col_e]
-        z = (s - s.mean()) / s.std(ddof=1)
-        mask = z.abs() > 3.0
-        for idx in df.index[mask]:
-            outlier_rows.append(
-                {
-                    "Waktu (s)": int(df.loc[idx, COL_WAKTU]),
-                    "Rangkaian": nama,
-                    "Error (°C)": round(float(df.loc[idx, col_e]), 4),
-                    "Skor-z": round(float(z.loc[idx]), 4),
-                    "Fase": df.loc[idx, "fase"],
-                }
-            )
+    for basis, df_basis in (("Penuh n=120", df), ("Tunak n=115", df_tunak)):
+        for nama, _, _, col_e, _ in RANGKAIAN_META:
+            s = df[col_e]
+            z = (s - df_basis[col_e].mean()) / df_basis[col_e].std(ddof=1)
+            mask = z.abs() > 3.0
+            for idx in df.index[mask]:
+                outlier_rows.append(
+                    {
+                        "Basis Mean/SD": basis,
+                        "Waktu (s)": int(df.loc[idx, COL_WAKTU]),
+                        "Rangkaian": nama,
+                        "Error (°C)": round(float(df.loc[idx, col_e]), 4),
+                        "Skor-z": round(float(z.loc[idx]), 4),
+                        "Fase": df.loc[idx, "fase"],
+                    }
+                )
     df_outliers = pd.DataFrame(outlier_rows)
     if not df_outliers.empty:
-        df_outliers = df_outliers.sort_values(["Waktu (s)", "Rangkaian"]).reset_index(drop=True)
+        df_outliers = df_outliers.sort_values(["Basis Mean/SD", "Rangkaian", "Waktu (s)"]).reset_index(drop=True)
 
     df_ringkas_prep = pd.DataFrame(
         [
@@ -182,18 +196,26 @@ def compute_descriptive(df_subset: pd.DataFrame) -> pd.DataFrame:
     for nama, _, _, col_e, _ in RANGKAIAN_META:
         s = df_subset[col_e]
         rmse = float(np.sqrt(np.mean(s**2)))
+        r1 = float(s.autocorr(lag=1))
+        q1, q3 = float(s.quantile(0.25)), float(s.quantile(0.75))
         rows.append(
             {
                 "Rangkaian": nama,
                 "n": int(len(s)),
                 "Mean Error (°C)": float(s.mean()),
+                "Median Error (°C)": float(s.median()),
+                "Q1 (°C)": q1,
+                "Q3 (°C)": q3,
+                "IQR (°C)": q3 - q1,
                 "Simpangan Baku (°C)": float(s.std(ddof=1)),
                 "Min (°C)": float(s.min()),
                 "Maks (°C)": float(s.max()),
                 "|e| Maks (°C)": float(s.abs().max()),
                 "RMSE (°C)": rmse,
                 "RMSE (% rentang 100 °C)": (rmse / RENTANG_SKALA) * 100.0,
-                "Autokorelasi Lag-1": float(s.autocorr(lag=1)),
+                "Porsi Bias ē²/RMSE² (%)": float(s.mean() ** 2 / rmse**2 * 100.0),
+                "Autokorelasi Lag-1": r1,
+                "n_eff = n(1-r1)/(1+r1)": n_eff(len(s), r1),
             }
         )
     return pd.DataFrame(rows)
@@ -340,6 +362,11 @@ def tahap_3_akurasi(df_tunak: pd.DataFrame) -> dict[str, Any]:
                 f"Verifikasi ttest_rel gagal pada {nama}: diff_t={diff_t}, diff_p={diff_p}"
             )
 
+        # Koreksi autokorelasi: SE memakai n_eff, df = n_eff - 1
+        ne = n_eff(n, float(df_tunak[col_e].autocorr(lag=1)))
+        t_adj = d_bar / (s_d / np.sqrt(ne))
+        p_adj = float(2.0 * stats.t.sf(abs(t_adj), df=ne - 1.0))
+
         tolak = p_val < ALPHA
         keputusan = "Tolak H0" if tolak else "Terima H0"
         interpretasi = (
@@ -357,6 +384,11 @@ def tahap_3_akurasi(df_tunak: pd.DataFrame) -> dict[str, Any]:
                 "Margin Error 95% (°C)": margin,
                 "CI 95% Bawah (°C)": ci_low,
                 "CI 95% Atas (°C)": ci_high,
+                "t hitung": t_stat,
+                "Nilai p": p_val,
+                "n_eff": ne,
+                "t (koreksi n_eff)": t_adj,
+                "Nilai p (koreksi n_eff)": p_adj,
                 "Selisih Verifikasi t (ttest_rel)": diff_t,
                 "Selisih Verifikasi p (ttest_rel)": diff_p,
             }
@@ -391,13 +423,67 @@ def tahap_3_akurasi(df_tunak: pd.DataFrame) -> dict[str, Any]:
     }
 
 
+def bootstrap_blok(df_tunak: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """CI 95% RMSE dan σ dengan moving block bootstrap (tahan autokorelasi), indeks waktu sama untuk ketiga rangkaian."""
+    err = df_tunak[[m[3] for m in RANGKAIAN_META]].to_numpy()
+    n = len(err)
+    rng = np.random.default_rng(SEED)
+    n_blok = int(np.ceil(n / BLOK_BOOTSTRAP))
+    starts = rng.integers(0, n - BLOK_BOOTSTRAP + 1, size=(N_BOOTSTRAP, n_blok))
+    idx = (starts[:, :, None] + np.arange(BLOK_BOOTSTRAP)).reshape(N_BOOTSTRAP, -1)[:, :n]
+    sampel = err[idx]  # (B, n, 3)
+    rmse_b = np.sqrt(np.mean(sampel**2, axis=1)) / RENTANG_SKALA * 100.0
+    sd_b = np.std(sampel, axis=1, ddof=1)
+    batas_rmse = SIGMA0 / RENTANG_SKALA * 100.0
+
+    rows = []
+    for i, (nama, *_rest) in enumerate(RANGKAIAN_META):
+        rmse = float(np.sqrt(np.mean(err[:, i] ** 2)) / RENTANG_SKALA * 100.0)
+        r_lo, r_hi = np.percentile(rmse_b[:, i], [2.5, 97.5])
+        s_lo, s_hi = np.percentile(sd_b[:, i], [2.5, 97.5])
+        assert r_lo <= rmse <= r_hi, f"RMSE titik di luar CI bootstrap ({nama})"
+        rows.append(
+            {
+                "Rangkaian": nama,
+                "RMSE (%)": rmse,
+                "CI 95% RMSE Bawah (%)": r_lo,
+                "CI 95% RMSE Atas (%)": r_hi,
+                "P_boot(RMSE > 5%)": float(np.mean(rmse_b[:, i] > batas_rmse)),
+                "Kesimpulan RMSE <= 5%": (
+                    "Memenuhi (CI di bawah 5%)" if r_hi < batas_rmse
+                    else "Tidak memenuhi (CI di atas 5%)" if r_lo > batas_rmse
+                    else "Tidak dapat diputuskan (5% di dalam CI)"
+                ),
+                "s (°C)": float(np.std(err[:, i], ddof=1)),
+                "CI 95% σ Bawah (bootstrap)": s_lo,
+                "CI 95% σ Atas (bootstrap)": s_hi,
+            }
+        )
+
+    selisih_rows = []
+    for i, j in [(0, 1), (0, 2), (1, 2)]:
+        d = rmse_b[:, i] - rmse_b[:, j]
+        lo, hi = np.percentile(d, [2.5, 97.5])
+        selisih_rows.append(
+            {
+                "Pasangan": f"{RANGKAIAN_META[i][0]} - {RANGKAIAN_META[j][0]}",
+                "Selisih RMSE (%)": float(rows[i]["RMSE (%)"] - rows[j]["RMSE (%)"]),
+                "CI 95% Bawah (%)": lo,
+                "CI 95% Atas (%)": hi,
+                "Keputusan": "Berbeda (CI tidak memuat 0)" if lo > 0 or hi < 0 else "Tidak berbeda (CI memuat 0)",
+            }
+        )
+    return {"df_boot": pd.DataFrame(rows), "df_boot_selisih": pd.DataFrame(selisih_rows)}
+
+
 def tahap_4_presisi(df_tunak: pd.DataFrame) -> dict[str, Any]:
     """Tahap 4: CI 95% variansi & SD, uji chi-square satu sisi σ², dan uji F dua sisi."""
     n = len(df_tunak)
     df_dof = n - 1
     chi2_upper_ci = float(stats.chi2.isf(ALPHA / 2.0, df=df_dof))
     chi2_lower_ci = float(stats.chi2.ppf(ALPHA / 2.0, df=df_dof))
-    chi2_crit_one = float(stats.chi2.isf(ALPHA, df=df_dof))
+    # Uji sisi kiri: H1 σ < σ0 adalah klaim "presisi memenuhi spesifikasi", jadi ini yang harus dibuktikan.
+    chi2_crit_one = float(stats.chi2.ppf(ALPHA, df=df_dof))
 
     ci_rows = []
     uji_chi2_rows = []
@@ -416,13 +502,13 @@ def tahap_4_presisi(df_tunak: pd.DataFrame) -> dict[str, Any]:
         sd_high = float(np.sqrt(var_high))
 
         chi2_stat = (df_dof * s2) / (SIGMA0**2)
-        p_val = float(stats.chi2.sf(chi2_stat, df=df_dof))
+        p_val = float(stats.chi2.cdf(chi2_stat, df=df_dof))
         tolak = p_val < ALPHA
         keputusan = "Tolak H0" if tolak else "Terima H0"
         interpretasi = (
-            f"Pada α={ALPHA}, variansi error {nama} (s²={s2:.4f}) melebihi batas σ0²={SIGMA0**2:.1f} secara signifikan."
+            f"Pada α={ALPHA}, terbukti σ error {nama} (s={sd:.4f} °C) lebih kecil dari batas σ0={SIGMA0:.1f} °C."
             if tolak
-            else f"Pada α={ALPHA}, tidak ada bukti variansi error {nama} (s²={s2:.4f}) melebihi σ0²={SIGMA0**2:.1f}."
+            else f"Pada α={ALPHA}, belum terbukti σ error {nama} (s={sd:.4f} °C) lebih kecil dari batas σ0={SIGMA0:.1f} °C."
         )
 
         ci_rows.append(
@@ -440,8 +526,8 @@ def tahap_4_presisi(df_tunak: pd.DataFrame) -> dict[str, Any]:
         uji_chi2_rows.append(
             format_uji_hipotesis(
                 objek=f"{nama} (df={df_dof})",
-                h0=f"σ² <= {SIGMA0**2:.1f}",
-                h1=f"σ² > {SIGMA0**2:.1f}",
+                h0=f"σ² >= {SIGMA0**2:.1f}",
+                h1=f"σ² < {SIGMA0**2:.1f}",
                 stat_uji=chi2_stat,
                 nilai_kritis=chi2_crit_one,
                 nilai_p=p_val,
@@ -457,7 +543,7 @@ def tahap_4_presisi(df_tunak: pd.DataFrame) -> dict[str, Any]:
             "chi2_stat": chi2_stat,
             "p_val": p_val,
             "keputusan": keputusan,
-            "lebih_dari_sigma0": tolak,
+            "presisi_ok": tolak,
         }
 
     # Uji F dua sisi antar-pasangan
@@ -519,6 +605,7 @@ def tahap_4_presisi(df_tunak: pd.DataFrame) -> dict[str, Any]:
         "df_catatan": df_catatan,
         "status": presisi_status,
         "f_summary": f_status_summary,
+        **bootstrap_blok(df_tunak),
     }
 
 
@@ -709,12 +796,31 @@ def tahap_5_anova(df_tunak: pd.DataFrame) -> dict[str, Any]:
         for k, v in tukey_per_rangkaian.items()
     }
 
+    # ANOVA pada e menguji beda bias; akurasi dibandingkan lewat |e| dan e² (+ Friedman non-parametrik).
+    akurasi_rows = []
+    for label, fungsi in (("e (bias)", lambda x: x), ("|e|", np.abs), ("e²", np.square)):
+        y = fungsi(mat)
+        aov_y = anova_lm(ols("y ~ C(rangkaian) + C(waktu)", data=df_long.assign(y=fungsi(df_long["e"]))).fit(), typ=2)
+        fr = stats.friedmanchisquare(*y.T)
+        akurasi_rows.append(
+            {
+                "Metrik": label,
+                **{f"Rata-rata {nm}": float(v) for nm, v in zip(names, y.mean(axis=0))},
+                "F Rangkaian (ANOVA 2 jalur)": float(aov_y.loc["C(rangkaian)", "F"]),
+                "p ANOVA": float(aov_y.loc["C(rangkaian)", "PR(>F)"]),
+                "χ² Friedman": float(fr.statistic),
+                "p Friedman": float(fr.pvalue),
+            }
+        )
+    assert abs(akurasi_rows[0]["F Rangkaian (ANOVA 2 jalur)"] - f_a) < 1e-8, "ANOVA e tidak cocok dengan hitungan manual"
+
     return {
         "df_anova": df_anova,
         "df_uji": pd.DataFrame(uji_rows),
         "df_tukey": pd.DataFrame(tukey_rows),
         "df_tukey_uji": pd.DataFrame(tukey_uji_rows),
         "tukey_summary": tukey_summary,
+        "df_akurasi": pd.DataFrame(akurasi_rows),
         "tolak_rangkaian": tolak_a,
         "f_a": f_a,
         "p_a": p_a,
@@ -791,11 +897,61 @@ def tahap_6_rentang_suhu(df_tunak: pd.DataFrame) -> dict[str, Any]:
             "berbeda": tolak,
         }
 
+    # Regresi e terhadap S dengan SE HAC (Newey-West): uji gain/kemiringan yang tahan autokorelasi.
+    # Rentang rendah/tinggi identik dengan paruh waktu kedua/pertama, jadi Welch tidak memisahkan suhu dari drift waktu.
+    s_std = df_tunak[COL_STD].to_numpy()
+    s_c = s_std - s_std.mean()
+    hac = {"cov_type": "HAC", "cov_kwds": {"maxlags": int(4 * (len(s_c) / 100) ** (2 / 9))}}
+    reg_rows = []
+    for nama, _, _, col_e, _ in RANGKAIAN_META:
+        e = df_tunak[col_e].to_numpy()
+        lin = sm.OLS(e, sm.add_constant(s_c)).fit(**hac)
+        kuad = sm.OLS(e, sm.add_constant(np.column_stack([s_c, s_c**2]))).fit(**hac)
+        assert abs(lin.params[1] - np.polyfit(s_c, e, 1)[0]) < 1e-10, "Slope OLS tidak cocok dengan polyfit"
+        b_lo, b_hi = lin.conf_int(alpha=ALPHA)[1]
+        reg_rows.append(
+            {
+                "Rangkaian": nama,
+                "Intersep di S rata-rata (°C)": float(lin.params[0]),
+                "p Intersep (HAC)": float(lin.pvalues[0]),
+                "Slope de/dS (°C/°C)": float(lin.params[1]),
+                "CI 95% Slope Bawah": float(b_lo),
+                "CI 95% Slope Atas": float(b_hi),
+                "p Slope (HAC)": float(lin.pvalues[1]),
+                "Gain X/S = 1 + slope": float(1.0 + lin.params[1]),
+                "R² Linear": float(lin.rsquared),
+                "Koef. Kuadrat (°C/°C²)": float(kuad.params[2]),
+                "p Kuadrat (HAC)": float(kuad.pvalues[2]),
+                "Keputusan Slope": "Ada error gain (Tolak H0)" if lin.pvalues[1] < ALPHA else "Tidak terbukti (Terima H0)",
+            }
+        )
+
     return {
         "df_desk": pd.DataFrame(desk_rows),
         "df_uji": pd.DataFrame(uji_rows),
+        "df_regresi": pd.DataFrame(reg_rows),
         "status": welch_status,
     }
+
+
+def _uji_cochran(df_tunak: pd.DataFrame) -> dict[str, Any]:
+    """Cochran's Q untuk proporsi lolos toleransi pada data berpasangan (blok = waktu)."""
+    lolos = (df_tunak[[m[3] for m in RANGKAIAN_META]].abs() <= TOLERANSI).astype(int).to_numpy()
+    res = cochrans_q(lolos)
+    tolak = res.pvalue < ALPHA
+    return format_uji_hipotesis(
+        objek=f"Cochran's Q berpasangan (df={int(res.df)})",
+        h0="Proporsi lolos toleransi sama pada ketiga rangkaian",
+        h1="Proporsi lolos toleransi berbeda minimal pada satu rangkaian",
+        stat_uji=res.statistic,
+        nilai_kritis=float(stats.chi2.isf(ALPHA, df=res.df)),
+        nilai_p=res.pvalue,
+        keputusan="Tolak H0" if tolak else "Terima H0",
+        interpretasi=(
+            f"Pada α={ALPHA}, dengan memperhitungkan pasangan per waktu, proporsi lolos "
+            f"{'berbeda' if tolak else 'tidak berbeda'} signifikan (Q={res.statistic:.4f}, p={res.pvalue:.4f})."
+        ),
+    )
 
 
 def tahap_7_kesesuaian(df_tunak: pd.DataFrame) -> dict[str, Any]:
@@ -868,7 +1024,9 @@ def tahap_7_kesesuaian(df_tunak: pd.DataFrame) -> dict[str, Any]:
                 nilai_p=float(p_val),
                 keputusan=keputusan,
                 interpretasi=interpretasi,
-            )
+            ),
+            # Data lolos/tidak lolos berpasangan per waktu, sehingga Cochran's Q adalah uji yang sesuai.
+            _uji_cochran(df_tunak),
         ]
     )
 
@@ -916,7 +1074,7 @@ def tahap_8_ringkasan(
                 "CI 95% Lolos (%)": f"[{s7['ci_low']*100:.2f}%, {s7['ci_high']*100:.2f}%]",
                 "Normalitas χ²": s2["keputusan"],
                 "Uji Bias (μ=0)": s3["keputusan"],
-                "Uji Presisi (σ²<=1)": s4["keputusan"],
+                f"Uji Presisi (H1: σ<{SIGMA0:g})": s4["keputusan"],
                 "Uji F Presisi (Indikatif)": t4["f_summary"][nama],
                 "ANOVA Rangkaian": "Tolak H0" if t5["tolak_rangkaian"] else "Terima H0",
                 "Tukey HSD": t5["tukey_summary"][nama],
@@ -927,7 +1085,7 @@ def tahap_8_ringkasan(
                 "_sd": s4["sd"],
                 "_p_lolos": s7["p_hat"],
                 "_tak_berbias": 1 if not s3["berbias"] else 0,
-                "_presisi_ok": 1 if not s4["lebih_dari_sigma0"] else 0,
+                "_presisi_ok": 1 if s4["presisi_ok"] else 0,
             }
         )
 
@@ -1001,6 +1159,21 @@ def tahap_8_ringkasan(
             "Detail Hasil Uji": (
                 "Uji F dua sisi mengasumsikan sampel independen, padahal ketiga rangkaian diukur "
                 "secara simultan/berpasangan pada waktu yang sama sehingga hasil uji F bersifat indikatif."
+            ),
+        }
+    )
+
+    sel = t4["df_boot_selisih"]
+    tak_beda = sel.loc[sel["Keputusan"].str.startswith("Tidak"), "Pasangan"].tolist()
+    keterbatasan_rows.append(
+        {
+            "Aspek Asumsi": "Signifikansi Peringkat RMSE (Tahap 4, Block Bootstrap)",
+            "Status": "Peringkat Tidak Teruji Penuh" if tak_beda else "Teruji",
+            "Detail Hasil Uji": (
+                "CI 95% selisih RMSE memuat 0 pada pasangan: " + "; ".join(tak_beda)
+                + ". Urutan peringkat pada pasangan tersebut hanya deskriptif."
+                if tak_beda
+                else "Semua selisih RMSE antar-pasangan signifikan."
             ),
         }
     )
@@ -1315,7 +1488,7 @@ def main() -> None:
     print_section("TAHAP 0 — PERSIAPAN & VALIDASI DATA")
     df_penuh, df_tunak, prep_info = load_and_prepare_data()
     print_table("Ringkasan Pembagian Data", prep_info["df_ringkas_prep"])
-    print_table("Titik Error dengan |z| > 3 (Justifikasi Pemisahan Transien)", prep_info["df_outliers"])
+    print_table("Titik Error dengan |z| > 3 (Basis Data Penuh & Tunak)", prep_info["df_outliers"])
 
     print_section("TAHAP 1 — STATISTIK DESKRIPTIF")
     t1 = tahap_1_deskriptif(df_tunak, df_penuh)
@@ -1337,9 +1510,11 @@ def main() -> None:
     print_section("TAHAP 4 — PRESISI (n = 115)")
     t4 = tahap_4_presisi(df_tunak)
     print_table("Interval Kepercayaan 95% Variansi (σ²) dan Simpangan Baku (σ)", t4["df_ci"])
-    print_table("Uji χ² Satu Sisi (H0: σ² <= 1.0)", t4["df_uji_chi2"])
+    print_table(f"Uji χ² Satu Sisi Kiri (H0: σ² >= {SIGMA0**2:g}, H1: σ² < {SIGMA0**2:g})", t4["df_uji_chi2"])
     print_table("Uji F Dua Sisi Antar-Pasangan (Indikatif)", t4["df_uji_f"])
     print(f"\nCatatan: {t4['df_catatan'].iloc[0, 0]}")
+    print_table(f"CI 95% RMSE & σ Moving Block Bootstrap (blok={BLOK_BOOTSTRAP}, B={N_BOOTSTRAP})", t4["df_boot"])
+    print_table("CI 95% Selisih RMSE Antar-Rangkaian (Block Bootstrap)", t4["df_boot_selisih"])
 
     print_section("TAHAP 5 — PERBANDINGAN RANGKAIAN: ANOVA DUA JALUR (n = 115)")
     t5 = tahap_5_anova(df_tunak)
@@ -1348,17 +1523,19 @@ def main() -> None:
     if not t5["df_tukey"].empty:
         print_table("Uji Lanjut Tukey HSD Manual (MS_error & df_error ANOVA)", t5["df_tukey"])
         print_table("Ringkasan Uji Hipotesis Tukey HSD (Format Seragam)", t5["df_tukey_uji"])
+    print_table("Perbandingan Bias vs Akurasi (e, |e|, e²): ANOVA Dua Jalur & Friedman", t5["df_akurasi"])
 
     print_section("TAHAP 6 — PENGARUH RENTANG SUHU: UJI WELCH (n = 115)")
     t6 = tahap_6_rentang_suhu(df_tunak)
     print_table("Statistik Rentang Suhu Rendah vs Tinggi & df Welch-Satterthwaite", t6["df_desk"])
     print_table("Ringkasan Uji t Welch Dua Sisi", t6["df_uji"])
+    print_table("Regresi Error terhadap Suhu Standar (SE HAC Newey-West)", t6["df_regresi"])
 
     print_section("TAHAP 7 — KESESUAIAN TOLERANSI ±2.0 °C (n = 115)")
     t7 = tahap_7_kesesuaian(df_tunak)
     print_table("Proporsi Lolos Toleransi |e| <= 2.0 °C & CI 95%", t7["df_prop"])
     print_table("Tabel Kontingensi 3×2 (Frekuensi Observasi & Ekspektasi)", t7["df_kontingensi"])
-    print_table("Uji Independensi Kontingensi 3×2", t7["df_uji"])
+    print_table("Uji Kontingensi 3×2 & Cochran's Q (Berpasangan)", t7["df_uji"])
 
     print_section("TAHAP 8 — RINGKASAN & PERINGKAT OBJEKTIF")
     t8 = tahap_8_ringkasan(t1, t2, t3, t4, t5, t6, t7)
@@ -1372,7 +1549,7 @@ def main() -> None:
             "Tahap0_Persiapan",
             [
                 ("Ringkasan Pembagian Data", prep_info["df_ringkas_prep"]),
-                ("Titik Error dengan |z| > 3 (Justifikasi Fase Transien)", prep_info["df_outliers"]),
+                ("Titik Error dengan |z| > 3 (Basis Data Penuh & Tunak)", prep_info["df_outliers"]),
                 ("Dataset Terolah (n = 120)", df_penuh),
             ],
         ),
@@ -1403,9 +1580,11 @@ def main() -> None:
             "Tahap4_Presisi",
             [
                 ("CI 95% Variansi (σ²) dan Simpangan Baku (σ)", t4["df_ci"]),
-                ("Uji χ² Satu Sisi Variansi (H0: σ² <= 1.0)", t4["df_uji_chi2"]),
+                (f"Uji χ² Satu Sisi Kiri Variansi (H0: σ² >= {SIGMA0**2:g}, H1: σ² < {SIGMA0**2:g})", t4["df_uji_chi2"]),
                 ("Uji F Dua Sisi Antar-Pasangan (Indikatif)", t4["df_uji_f"]),
                 ("Catatan Asumsi Independensi Uji F", t4["df_catatan"]),
+                (f"CI 95% RMSE & σ Moving Block Bootstrap (blok={BLOK_BOOTSTRAP}, B={N_BOOTSTRAP})", t4["df_boot"]),
+                ("CI 95% Selisih RMSE Antar-Rangkaian (Block Bootstrap)", t4["df_boot_selisih"]),
             ],
         ),
         (
@@ -1415,6 +1594,7 @@ def main() -> None:
                 ("Ringkasan Uji Hipotesis ANOVA Dua Jalur", t5["df_uji"]),
                 ("Uji Lanjut Tukey HSD Manual (Detail Numerik)", t5["df_tukey"]),
                 ("Ringkasan Uji Hipotesis Tukey HSD (Format Seragam)", t5["df_tukey_uji"]),
+                ("Perbandingan Bias vs Akurasi (e, |e|, e²): ANOVA Dua Jalur & Friedman", t5["df_akurasi"]),
             ],
         ),
         (
@@ -1422,6 +1602,7 @@ def main() -> None:
             [
                 ("Statistik Rentang Suhu & Derajat Kebebasan Welch-Satterthwaite", t6["df_desk"]),
                 ("Ringkasan Uji Welch Dua Sisi", t6["df_uji"]),
+                ("Regresi Error terhadap Suhu Standar (SE HAC Newey-West)", t6["df_regresi"]),
             ],
         ),
         (
@@ -1429,7 +1610,7 @@ def main() -> None:
             [
                 ("Proporsi Lolos Toleransi ±2.0 °C & CI 95%", t7["df_prop"]),
                 ("Tabel Kontingensi 3×2 (O_ij & E_ij)", t7["df_kontingensi"]),
-                ("Ringkasan Uji Independensi Kontingensi 3×2", t7["df_uji"]),
+                ("Ringkasan Uji Kontingensi 3×2 & Cochran's Q (Berpasangan)", t7["df_uji"]),
             ],
         ),
         (
