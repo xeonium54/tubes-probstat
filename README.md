@@ -23,7 +23,7 @@ probstat/
 
 - `ALPHA = 0.05` (tingkat signifikansi, CI 95%)
 - `SIGMA0 = 5.0` °C (batas presisi = 5% rentang 0–100 °C, sama dengan batas RMSE; uji sisi kiri $H_0: \sigma^2 \ge 25$ vs $H_1: \sigma^2 < 25$)
-- `BLOK_BOOTSTRAP = 10`, `N_BOOTSTRAP = 10000`, `SEED = 20261204` (moving block bootstrap CI 95% RMSE dan σ)
+- `LANGKAH_SUBSAMPEL = 5` (uji t berpasangan ulang pada subsampel 1 data tiap 50 s, `n = 23`, dengan 5 pilihan titik awal)
 - `TOLERANSI = 2.0` °C (batas kesesuaian pengukuran $|e| \le 2.0\text{ °C}$)
 - `TRANSIEN_MAX_T = 40` s (pemisah fase transien `t <= 40 s` dengan `n = 5` dan tunak `t > 40 s` dengan `n = 115`)
 - `K_KELAS = 8` (jumlah kelas berpeluang sama pada uji normalitas Goodness of Fit $\chi^2$)
@@ -33,14 +33,14 @@ probstat/
 ## Alur Tahapan Analisis (`script/analisis.py`)
 
 0. **Tahap 0 — Persiapan & Validasi Data (`Tahap0_Persiapan`)**: validasi 120 baris dan kecocokan error terhitung `rangkaian - standar` terhadap kolom CSV, pelabelan `fase` dan `rentang_suhu`, serta pemeriksaan titik `|z| > 3` dengan dua basis mean/SD (data penuh `n = 120` dan data tunak `n = 115`).
-1. **Tahap 1 — Statistik Deskriptif (`Tahap1_Deskriptif`)**: mean, median, Q1, Q3, IQR, simpangan baku (`ddof=1`), min, maks, `|e|` maks, RMSE (°C dan % skala), porsi bias $\bar{e}^2/\text{RMSE}^2$, autokorelasi lag-1, dan $n_{\text{eff}} = n(1-r_1)/(1+r_1)$ untuk data tunak (`n = 115`) dan penuh (`n = 120`), serta matriks korelasi 3×3 error (`n = 115`).
+1. **Tahap 1 — Statistik Deskriptif (`Tahap1_Deskriptif`)**: mean, median, Q1, Q3, IQR, simpangan baku (`ddof=1`), min, maks, `|e|` maks, RMSE (°C dan % skala), porsi bias $\bar{e}^2/\text{RMSE}^2$, dan autokorelasi lag-1 untuk data tunak (`n = 115`) dan penuh (`n = 120`), serta matriks korelasi 3×3 error (`n = 115`).
 2. **Tahap 2 — Uji Normalitas Goodness of Fit $\chi^2$ (`Tahap2_Normalitas`)**: pengujian distribusi normal per rangkaian dengan `k = 8` kelas berpeluang sama ($E_i = 14.375$, derajat kebebasan $\nu = k - 1 - 2 = 5$).
-3. **Tahap 3 — Akurasi / Bias (`Tahap3_Akurasi`)**: CI 95% rata-rata error dan uji t berpasangan dua sisi ($H_0: \mu_D = 0$), terverifikasi dengan `scipy.stats.ttest_rel`, ditambah nilai p terkoreksi autokorelasi (SE dengan $n_{\text{eff}}$, $df = n_{\text{eff}} - 1$).
-4. **Tahap 4 — Presisi & RMSE (`Tahap4_Presisi`)**: CI 95% variansi ($\sigma^2$) dan simpangan baku ($\sigma$), uji $\chi^2$ satu sisi kiri ($H_0: \sigma^2 \ge 25$, $H_1: \sigma^2 < 25$), uji F dua sisi antar-pasangan (indikatif), serta CI 95% RMSE, σ, dan selisih RMSE antar-rangkaian dengan moving block bootstrap (tahan autokorelasi).
-5. **Tahap 5 — Perbandingan Rangkaian (`Tahap5_ANOVA`)**: ANOVA dua jalur tanpa pengulangan (`rangkaian` sebagai faktor utama, `waktu` sebagai blok), terverifikasi dengan `statsmodels.stats.anova.anova_lm`, dilanjutkan uji Tukey HSD manual berbasis $MS_{\text{error}}$ dan $df_{\text{error}}$. Ditambah perbandingan pada metrik akurasi $|e|$ dan $e^2$ (ANOVA dua jalur dan uji Friedman), karena ANOVA pada $e$ hanya menguji beda bias.
-6. **Tahap 6 — Pengaruh Rentang Suhu (`Tahap6_RentangSuhu`)**: uji t Welch dua sisi antara suhu `rendah` dan `tinggi` beserta derajat kebebasan Welch–Satterthwaite, terverifikasi dengan `scipy.stats.ttest_ind(..., equal_var=False)`, serta regresi $e$ terhadap suhu standar (linear dan kuadratik) dengan SE HAC Newey-West untuk menguji error gain.
-7. **Tahap 7 — Kesesuaian Toleransi (`Tahap7_Kesesuaian`)**: proporsi lolos $|e| \le 2.0\text{ °C}$ beserta CI 95%, uji kontingensi 3×2, dan uji Cochran's Q (data berpasangan per waktu).
-8. **Tahap 8 — Ringkasan & Keterbatasan (`Tahap8_Ringkasan`)**: tabel ringkasan seluruh uji, peringkat rangkaian berbasis RMSE/SD/|bias|, serta evaluasi dinamis asumsi yang tidak terpenuhi (termasuk signifikansi peringkat dari CI selisih RMSE).
+3. **Tahap 3 — Akurasi / Bias (`Tahap3_Akurasi`)**: CI 95% rata-rata error dan uji t berpasangan dua sisi ($H_0: \mu_D = 0$), terverifikasi dengan `scipy.stats.ttest_rel`, ditambah uji t berpasangan ulang pada subsampel 1 data tiap 50 s (`n = 23`, 5 titik awal) sebagai pemeriksaan pengaruh autokorelasi.
+4. **Tahap 4 — Presisi & RMSE (`Tahap4_Presisi`)**: CI 95% variansi ($\sigma^2$) dan simpangan baku ($\sigma$), uji $\chi^2$ satu sisi kiri ($H_0: \sigma^2 \ge 25$, $H_1: \sigma^2 < 25$), uji F dua sisi antar-pasangan (indikatif), serta perbandingan langsung RMSE titik dengan batas 5% rentang skala.
+5. **Tahap 5 — Perbandingan Rangkaian (`Tahap5_ANOVA`)**: ANOVA dua jalur tanpa pengulangan (`rangkaian` sebagai faktor utama, `waktu` sebagai blok), terverifikasi dengan `statsmodels.stats.anova.anova_lm`, dilanjutkan uji Tukey HSD manual berbasis $MS_{\text{error}}$ dan $df_{\text{error}}$. Ditambah perbandingan pada metrik akurasi $|e|$ dan $e^2$ (ANOVA dua jalur) beserta uji Tukey HSD pada $|e|$, karena ANOVA pada $e$ hanya menguji beda bias.
+6. **Tahap 6 — Pengaruh Rentang Suhu (`Tahap6_RentangSuhu`)**: uji t Welch dua sisi antara suhu `rendah` dan `tinggi` beserta derajat kebebasan Welch–Satterthwaite, terverifikasi dengan `scipy.stats.ttest_ind(..., equal_var=False)`, serta regresi linear biasa (kuadrat terkecil) $e$ terhadap suhu standar (linear dan kuadratik) untuk menguji error gain.
+7. **Tahap 7 — Kesesuaian Toleransi (`Tahap7_Kesesuaian`)**: proporsi lolos $|e| \le 2.0\text{ °C}$ beserta CI 95% dan uji kontingensi 3×2.
+8. **Tahap 8 — Ringkasan & Keterbatasan (`Tahap8_Ringkasan`)**: tabel ringkasan seluruh uji, urutan deskriptif rangkaian berbasis RMSE/SD/|bias| (tidak diuji statistik), serta evaluasi dinamis asumsi yang tidak terpenuhi.
 
 ## Daftar Output
 
@@ -88,22 +88,22 @@ cd script
 
 - **Fase Transien**: Dengan mean/SD data penuh (`n = 120`), 7 titik $|z| > 3$ semuanya di fase transien (`Rangkaian I` `t = 0–40 s`, `Rangkaian III` `t = 0–10 s`; `Rangkaian II` tidak ada). Dengan mean/SD data tunak (`n = 115`), `Rangkaian III` juga punya dua titik $|z| > 3$ di fase tunak (`t = 470 s`, $z = -3.41$; `t = 810 s`, $z = +3.01$). Pemotongan `t <= 40 s` dibenarkan oleh respons termal awal, bukan oleh skor-z.
 - **Akurasi, Presisi, & Kesesuaian (Tunak, `n = 115`)**:
-  - **Bias**: ketiga rangkaian menolak $H_0: \mu_D = 0$ pada uji t biasa. Setelah koreksi autokorelasi ($n_{\text{eff}} = 21.5$, $54.9$, $56.1$), bias `Rangkaian I` tidak signifikan ($p = 0.3909$), sedangkan `II` dan `III` tetap signifikan ($p < 0.0001$).
-  - **Presisi ($\sigma_0 = 5$ °C, uji sisi kiri)**: ketiga rangkaian terbukti $\sigma < 5$ °C ($\chi^2 = 74.82$, $69.59$, $34.76$; $p = 0.0017$, $0.0003$, $< 0.0001$). CI 95% σ block bootstrap: I `[2.85, 4.65]`, II `[2.96, 4.45]`, III `[2.17, 3.36]` °C.
-  - **RMSE ≤ 5% (block bootstrap, blok 10)**: `Rangkaian I` `4.11%` CI `[3.35, 4.71]` dan `Rangkaian III` `3.63%` CI `[2.92, 4.33]` memenuhi. `Rangkaian II` `5.02%` CI `[3.69, 5.92]` tidak dapat diputuskan (5% di dalam CI). CI selisih RMSE ketiga pasangan memuat 0.
+  - **Bias**: ketiga rangkaian menolak $H_0: \mu_D = 0$ pada uji t berpasangan (`n = 115`; Rangkaian I $p = 0.0448$, II dan III $p < 0.0001$). Uji ulang pada subsampel 1 data tiap 50 s (`n = 23`): bias `Rangkaian I` tidak signifikan ($p = 0.4789$; `0.17–0.59` pada 5 titik awal), sedangkan `II` dan `III` tetap signifikan pada semua titik awal.
+  - **Presisi ($\sigma_0 = 5$ °C, uji sisi kiri)**: ketiga rangkaian terbukti $\sigma < 5$ °C ($\chi^2 = 74.82$, $69.59$, $34.76$; $p = 0.0017$, $0.0003$, $< 0.0001$). CI 95% σ (berbasis χ²): I `[3.59, 4.65]`, II `[3.46, 4.49]`, III `[2.44, 3.17]` °C.
+  - **RMSE ≤ 5% (dibandingkan langsung)**: `Rangkaian I` `4.11%` dan `Rangkaian III` `3.63%` memenuhi, `Rangkaian II` `5.02%` tidak memenuhi (5.02% > 5%).
   - **Normalitas $\chi^2$**: ditolak pada ketiga rangkaian (`α = 0.05`).
   - **ANOVA & Tukey HSD**: Rata-rata error berbeda signifikan antar-rangkaian ($F = 42.7918$, $p < 0.0001$); `Rangkaian I` (`+0.7665 °C`) berbeda signifikan dari `Rangkaian II` (`-3.1666 °C`) dan `Rangkaian III` (`-2.3727 °C`), sedangkan `Rangkaian II` vs `III` tidak berbeda signifikan ($p = 0.1835$).
   - **Presisi (Uji F indikatif)**: `Rangkaian III` memiliki simpangan baku terkecil (`2.7611 °C`) dan berbeda signifikan terhadap `Rangkaian I` (`4.0506 °C`, $p = 0.0001$) maupun `Rangkaian II` (`3.9065 °C`, $p = 0.0003$).
-  - **Akurasi ($|e|$, $e^2$)**: ANOVA dua jalur signifikan ($p = 0.0141$ dan $0.0043$), tetapi uji Friedman tidak ($p = 0.5445$). Beda yang kuat hanya pada bias, bukan pada akurasi.
+  - **Akurasi ($|e|$, $e^2$)**: ANOVA dua jalur signifikan ($p = 0.0141$ dan $0.0043$). Tukey HSD pada $|e|$: hanya `Rangkaian II` vs `III` yang berbeda ($p = 0.0125$; rata-rata $|e|$ 3.96 vs 2.97 °C), sedangkan I–II ($p = 0.1092$) dan I–III ($p = 0.6751$) tidak berbeda. Jadi `Rangkaian III` lebih akurat daripada `II`, dan `I` tidak berbeda dari keduanya.
   - **Rentang Suhu (Welch)**: Pengaruh rentang suhu signifikan pada `Rangkaian I` ($p < 0.0001$) dan `Rangkaian III` ($p = 0.0108$), namun tidak signifikan pada `Rangkaian II` ($p = 0.0873$). Rentang rendah/tinggi identik dengan paruh waktu kedua/pertama, sehingga efek suhu tercampur dengan drift waktu.
-  - **Regresi $e$ terhadap suhu standar (SE HAC)**: slope `Rangkaian I` $-0.2297$ °C/°C ($p < 0.0001$, gain $0.77$), `Rangkaian II` $-0.1302$ ($p = 0.0022$, gain $0.87$, suku kuadrat $p = 0.0002$), `Rangkaian III` $-0.0405$ ($p = 0.0848$, gain $0.96$). Error gain terbukti pada I dan II, tidak pada III.
-  - **Proporsi Lolos Toleransi (`±2.0 °C`)**: `Rangkaian I` `38.26%` (44/115), `Rangkaian II` `35.65%` (41/115), `Rangkaian III` `35.65%` (41/115); uji kontingensi 3×2 ($p = 0.8936$) dan Cochran's Q berpasangan ($Q = 0.2118$, $p = 0.8995$) tidak signifikan.
-- **Peringkat**: Karena proporsi lolos tidak berbeda signifikan, pemeringkatan mengacu pada hasil uji yang signifikan dan metrik kesalahan (`RMSE`, `SD`, `|bias|`). CI selisih RMSE semua pasangan memuat 0, jadi urutan ini deskriptif:
+  - **Regresi linear $e$ terhadap suhu standar (kuadrat terkecil)**: slope `Rangkaian I` $-0.2297$ °C/°C (CI `[-0.2810, -0.1785]`, $p < 0.0001$, gain $0.77$, $R^2 = 0.41$, suku kuadrat $p = 0.0099$), `Rangkaian II` $-0.1302$ (CI `[-0.1898, -0.0705]`, $p < 0.0001$, gain $0.87$, suku kuadrat $p < 0.0001$), `Rangkaian III` $-0.0405$ (CI `[-0.0854, 0.0044]`, $p = 0.0767$, gain $0.96$). Error gain terbukti pada I dan II, tidak pada III.
+  - **Proporsi Lolos Toleransi (`±2.0 °C`)**: `Rangkaian I` `38.26%` (44/115), `Rangkaian II` `35.65%` (41/115), `Rangkaian III` `35.65%` (41/115); uji kontingensi 3×2 tidak signifikan ($\chi^2 = 0.2250$, $p = 0.8936$).
+- **Urutan (deskriptif)**: Karena proporsi lolos tidak berbeda signifikan, urutan mengacu pada metrik kesalahan (`RMSE`, `SD`, `|bias|`). Selisih RMSE tidak diuji secara statistik, jadi urutan ini deskriptif:
   1. **Rangkaian III** — `RMSE = 3.6314 °C`, `SD = 2.7611 °C` (SD terkecil; uji F indikatif), bias `-2.3727 °C`, tanpa error gain yang signifikan sehingga cukup dikoreksi dengan BIAS.
   2. **Rangkaian I** — `RMSE = 4.1052 °C`, `SD = 4.0506 °C`, bias terkecil (`+0.7665 °C`), namun presisi rendah dan drift antar-rentang suhu paling besar.
   3. **Rangkaian II** — `RMSE = 5.0155 °C`, `SD = 3.9065 °C`, bias terbesar (`-3.1666 °C`), plus error gain dan kelengkungan yang signifikan.
 - **Keterbatasan Metodologis**:
   1. Asumsi **normalitas** error tidak terpenuhi pada ketiga rangkaian ($\chi^2$: `p = 0.0032`, `0.0490`, dan `0.0440`).
-  2. Asumsi **independensi observasi** tidak terpenuhi karena data berurutan waktu menunjukkan autokorelasi lag-1 yang signifikan pada ketiga rangkaian ($r_1 = 0.6855$, $0.3541$, dan $0.3445$; batas `±0.1828`).
+  2. Asumsi **independensi observasi** tidak terpenuhi karena data berurutan waktu menunjukkan autokorelasi lag-1 yang signifikan pada ketiga rangkaian ($r_1 = 0.6855$, $0.3541$, dan $0.3445$; batas `±0.1828`). Selang kepercayaan dan nilai p menganggap data saling bebas, sehingga selang cenderung terlalu sempit dan nilai p terlalu kecil. Pemeriksaan yang dilakukan hanya uji t ulang pada subsampel tiap 50 s.
   3. **Uji F dua sisi** mengasumsikan sampel saling independen, padahal ketiga rangkaian diukur secara simultan/berpasangan pada waktu dan suhu standar yang sama sehingga hasilnya bersifat indikatif.
-  4. **Peringkat RMSE** tidak teruji: CI 95% selisih RMSE (block bootstrap) memuat 0 pada ketiga pasangan.
+  4. **Urutan RMSE** tidak diuji secara statistik, sehingga hanya deskriptif. Perbandingan akurasi yang diuji adalah ANOVA dan Tukey HSD pada $|e|$.
